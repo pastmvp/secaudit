@@ -18,7 +18,7 @@ secaudit --server my-vps            # read-only SSH snapshot + external port che
 
 Or inside a Claude Code session: `/secaudit ~/code/my-app`. Scanners run locally without spawning a nested API step, and the active session performs the review so you can inspect findings and plan fixes immediately.
 
-> **Current review prompt language:** The included [`review.md`](review.md) and [`server/review.md`](server/review.md) checklists and CLI status messages are currently written in Russian. To generate English reports out of the box, add `"Write the final report in English."` at the top of `review.md` (or translate the checklist file) — the scanner and isolation pipeline is language-neutral.
+All CLI output, checklists ([`review.md`](review.md) and [`server/review.md`](server/review.md)), and generated Markdown reports are written in English.
 
 ---
 

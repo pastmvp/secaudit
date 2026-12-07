@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 mobileaddict
-"""Гигиена репозитория: что не должно попадать в git.
+"""Repository hygiene check: detect files and hosts that must stay out of git.
 
-    python3 hygiene.py <проект> <файл-отчёта.json>
-    python3 hygiene.py --danger <каталог>   # пути файлов с опасными именами, через \0
+    python3 hygiene.py <project_dir> <report.json>
+    python3 hygiene.py --danger <dir>   # null-delimited paths of dangerously named files
 
-Проверяет отслеживаемые файлы (git ls-files), историю имён файлов и добавленных строк:
-- файлы с опасными именами (.env, ключи, базы, сервисные аккаунты);
-- имена и адреса своих серверов в дереве и в истории: Host/HostName из ~/.ssh/config, имена из
-  SECAUDIT_HOSTS (через пробел), IP из файлов SECAUDIT_HOST_FILES (через двоеточие — например,
-  свой реестр серверов), адреса tailnet 100.64.0.0/10;
-- закрывает ли .gitignore .env и каталоги данных;
-- видимость remote на GitHub (публичный репо — строже).
-Значения в отчёт не пишутся целиком: только первые символы и место.
-Режим --danger — для secaudit.sh: тот же список опасных имён убирает файлы из копии перед разбором.
+Checks tracked files (git ls-files), historical filenames, and added diff lines across git history:
+- files with dangerous names (.env, keys, databases, service account JSONs);
+- private server aliases and IPs in tree and history: Host/HostName from ~/.ssh/config, hostnames from
+  SECAUDIT_HOSTS (space-separated), IPs extracted from SECAUDIT_HOST_FILES (colon-separated), and
+  tailnet addresses in 100.64.0.0/10;
+- whether .gitignore ignores .env files and data directories;
+- GitHub remote visibility (public repositories require stricter hygiene).
+Matched values are masked (leading characters + location only).
+--danger mode is used by secaudit.sh to strip matching files from the temporary copy before AI review.
 """
 import ipaddress
 import json
@@ -23,7 +23,7 @@ import re
 import subprocess
 import sys
 
-PROJ = OUT = None  # задаются в __main__
+PROJ = OUT = None  # set in __main__
 SSH = os.path.expanduser("~/.ssh/config")
 HOST_FILES = [os.path.expanduser(p) for p in os.environ.get("SECAUDIT_HOST_FILES", "").split(":") if p]
 EXTRA_HOSTS = os.environ.get("SECAUDIT_HOSTS", "").split()
@@ -38,12 +38,12 @@ TAILNET = ipaddress.ip_network("100.64.0.0/10")
 
 
 def git(*args):
-    # errors="replace": файл не в UTF-8 не должен ронять весь шаг
+    # errors="replace": non-UTF-8 files must not abort the scan
     return subprocess.run(["git", "-C", PROJ, *args], capture_output=True, text=True, errors="replace").stdout
 
 
 def grep_lines(*args):
-    """Строки git grep -z: путь, номер, текст. Делим только по переводу строки — splitlines резал бы и по \\x0c, \\u2028."""
+    """Parse git grep -z lines into (path, line_num, text). Split on \\n only so \\x0c/\\u2028 are preserved."""
     for line in git("grep", "-z", "-n", "-I", *args).split("\n"):
         parts = line.split("\0", 2)
         if len(parts) == 3:
@@ -51,11 +51,11 @@ def grep_lines(*args):
 
 
 def mask(v):
-    return v[:4] + "…" if len(v) > 6 else v[:2] + "…"
+    return v[:4] + "..." if len(v) > 6 else v[:2] + "..."
 
 
 def identifiers():
-    """Свои хосты: алиасы и адреса из ssh-конфига, SECAUDIT_HOSTS, IP из SECAUDIT_HOST_FILES."""
+    """Private hosts: SSH config aliases/hostnames, SECAUDIT_HOSTS, and IPs from SECAUDIT_HOST_FILES."""
     found = {v for v in EXTRA_HOSTS if len(v) >= 4}
     if os.path.exists(SSH):
         for line in open(SSH, encoding="utf-8", errors="replace"):
@@ -72,7 +72,7 @@ def identifiers():
         try:
             ip = ipaddress.ip_address(v)
             if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast:
-                continue  # 127.0.0.1, 0.0.0.0 — не свои адреса
+                continue  # skip 127.0.0.1, 0.0.0.0, link-local, multicast
         except ValueError:
             pass
         keep.add(v)
@@ -86,13 +86,13 @@ def tailnet(text):
             addr = ipaddress.ip_address(ip)
         except ValueError:
             continue
-        if addr in TAILNET and addr != TAILNET.network_address:  # сам диапазон 100.64.0.0/10 — не адрес
+        if addr in TAILNET and addr != TAILNET.network_address:  # ignore CIDR base 100.64.0.0 itself
             out.append(ip)
     return out
 
 
 def added_lines():
-    """(коммит, путь от проекта, строка) для каждой добавленной строки во всей истории проекта."""
+    """Yield (commit, project_relative_path, added_line) across full git history."""
     prefix = git("rev-parse", "--show-prefix").strip()
     p = subprocess.Popen(["git", "-C", PROJ, "-c", "core.quotePath=false", "log", "--all", "-p", "-U0", "--no-color", "--no-renames",
                           "--format=@@commit %h", "--", "."], stdout=subprocess.PIPE, text=True, errors="replace")
@@ -110,7 +110,7 @@ def added_lines():
 
 
 def list_danger(root):
-    """Для secaudit.sh: файлы под root с опасными именами, пути от root через \\0."""
+    """For secaudit.sh: print null-delimited relative paths of dangerously named files under root."""
     for d, _, files in os.walk(root):
         for f in files:
             rel = os.path.relpath(os.path.join(d, f), root)
@@ -123,7 +123,7 @@ COMPOSE = re.compile(r"(^|/)(docker-)?compose[^/]*\.ya?ml$")
 
 
 def compose_images(text):
-    """image: тех сервисов compose, у которых нет build: (свой образ из реестра не скачать)."""
+    """Extract image: values from compose services that have no build: block (local builds cannot be pulled)."""
     out, block, indent, inside = [], [], None, False
 
     def flush():
@@ -141,7 +141,7 @@ def compose_images(text):
             block, indent, inside = [], None, line.startswith("services:")
         elif inside:
             indent = ind if indent is None else indent
-            if ind == indent:  # следующий сервис
+            if ind == indent:  # next service block
                 flush()
                 block = []
             else:
@@ -152,8 +152,8 @@ def compose_images(text):
 
 
 def list_images(root):
-    """Для secaudit.sh: образы из реестров — FROM в Dockerfile и image: в compose, по строке.
-    Стадии сборки, scratch и ссылки с переменными (${...}) пропускаются: их не скачать как есть."""
+    """For secaudit.sh: list registry base images from Dockerfiles (FROM) and compose files (image:).
+    Build stages, scratch, and variable-interpolated refs (${...}) are skipped."""
     found = []
     for d, dirs, files in os.walk(root):
         dirs[:] = [x for x in dirs if x not in (".git", "node_modules")]
@@ -184,17 +184,17 @@ def list_images(root):
 def main():
     res = {"danger_files": [], "danger_in_history": [], "infra_ids": [], "tailnet_ips": [], "infra_in_history": [],
            "gitignore": [], "remote": []}
-    # Проект может быть подкаталогом репозитория: git -C PROJ сам ограничит ls-files/grep поддеревом
+    # Project may be a monorepo subdirectory: git -C PROJ scopes ls-files/grep to that subtree
     if subprocess.run(["git", "-C", PROJ, "rev-parse", "--show-toplevel"], capture_output=True).returncode != 0:
-        res["note"] = "не git-репозиторий — проверки истории и отслеживаемых файлов пропущены"
+        res["note"] = "not a git repository — history and tracked-file checks skipped"
         json.dump(res, open(OUT, "w"), ensure_ascii=False, indent=1)
         return
     tracked = [f for f in git("ls-files", "-z").split("\0") if f]
     for f in tracked:
         if DANGER.search(f) and not SAFE.search(f):
             res["danger_files"].append(f)
-    # Файл мог быть удалён из дерева, но остаться в истории
-    prefix = git("rev-parse", "--show-prefix").strip()  # log --name-only даёт пути от корня репо
+    # Files deleted from HEAD may still remain in git history
+    prefix = git("rev-parse", "--show-prefix").strip()  # log --name-only outputs repo-root paths
     hist = {f[len(prefix):] for f in git("log", "--all", "--diff-filter=A", "--name-only", "--format=", "--", ".").split("\n")
             if f.startswith(prefix)}
     for f in sorted(hist - set(tracked)):
@@ -203,12 +203,12 @@ def main():
 
     ids = identifiers()
     id_res = [re.compile(r"(?<![\w.-])" + re.escape(v) + r"(?![\w-])") for v in ids]
-    seen = set()  # (файл, значение) из дерева — в истории повторно не показываем
+    seen = set()  # avoid repeating findings already present in the working tree
     if ids:
         args = ["-F", "-w"]
         for v in ids:
             args += ["-e", v]
-        for path, ln, text in grep_lines(*args):  # -z — двоеточие в имени файла не ломает разбор
+        for path, ln, text in grep_lines(*args):  # -z handles colons in filenames safely
             hit = next((v for v, r in zip(ids, id_res) if r.search(text)), None)
             if hit:
                 res["infra_ids"].append({"file": path, "line": ln, "value": mask(hit)})
@@ -217,7 +217,7 @@ def main():
         for ip in tailnet(text):
             res["tailnet_ips"].append({"file": path, "line": ln, "value": mask(ip)})
             seen.add((path, ip))
-    # Удаление из дерева не убирает адрес из истории: смотрим добавленные строки всех коммитов
+    # Deleting from HEAD does not purge addresses from commit history: scan added diff lines
     for commit, path, text in added_lines():
         for v in [v for v, r in zip(ids, id_res) if r.search(text)] + tailnet(text):
             if (path, v) not in seen:
@@ -226,13 +226,13 @@ def main():
 
     for probe in [".env", ".env.local", "data/x.db", "x.sqlite", "docs/memory/x.md"]:
         if subprocess.run(["git", "-C", PROJ, "check-ignore", "-q", probe]).returncode != 0:
-            res["gitignore"].append(f"{probe} — НЕ игнорируется")
+            res["gitignore"].append(f"{probe} — NOT ignored")
 
-    # Без авторизации: аккаунтов gh несколько, а «видит ли репо посторонний» — ровно этот вопрос
+    # Unauthenticated check answers directly whether outsiders can see the GitHub repository
     for url in sorted(set(re.findall(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?\s", git("remote", "-v")))):
         code = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "15",
                                f"https://github.com/{url}"], capture_output=True, text=True).stdout
-        vis = {"200": "ПУБЛИЧНЫЙ", "404": "закрытый"}.get(code, f"неизвестно (HTTP {code})")
+        vis = {"200": "PUBLIC", "404": "private"}.get(code, f"unknown (HTTP {code})")
         res["remote"].append({"repo": url, "visibility": vis})
 
     json.dump(res, open(OUT, "w"), ensure_ascii=False, indent=1)

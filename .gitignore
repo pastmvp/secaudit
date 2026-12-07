@@ -1,4 +1,4 @@
-# Отчёты самопроверки и прочее локальное
+# Self-check reports and local artifacts
 docs/memory/
 __pycache__/
 *.pyc
