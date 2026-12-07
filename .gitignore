@@ -1,0 +1,11 @@
+# Отчёты самопроверки и прочее локальное
+docs/memory/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+*.db
+*.sqlite*
+.env.*
+*.pem
+*.key
